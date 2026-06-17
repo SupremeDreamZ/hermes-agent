@@ -1,0 +1,13 @@
+name: headroom
+version: "1.0.0"
+description: "Compress Hermes LLM request context with Headroom before provider calls. Reduces token usage by 80%+ on large tool outputs. Shows savings in chat via transform_llm_output hook."
+author: "SupremeDreamZ"
+kind: standalone
+provides_tools:
+  - headroom_retrieve
+  - headroom_status
+hooks:
+  - transform_llm_output
+requirements:
+  - headroom-ai
+  - httpx
