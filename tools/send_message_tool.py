@@ -146,8 +146,8 @@ SEND_MESSAGE_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["send", "list", "react", "unreact"],
-                "description": "Action to perform. 'send' (default) sends a message. 'list' returns all available channels/contacts across connected platforms. 'react' attaches an emoji reaction to a message (platforms that support it, e.g. photon/iMessage tapbacks). 'unreact' retracts a previously-added reaction."
+                "enum": ["send", "list", "react", "unreact", "create_topic"],
+                "description": "Action to perform. 'send' (default) sends a message. 'list' returns all available channels/contacts across connected platforms. 'react' attaches an emoji reaction to a message (platforms that support it, e.g. photon/iMessage tapbacks). 'unreact' retracts a previously-added reaction. 'create_topic' creates a new forum topic in a Telegram supergroup or DM (requires bot admin with Manage Topics permission)."
             },
             "target": {
                 "type": "string",
@@ -156,6 +156,10 @@ SEND_MESSAGE_SCHEMA = {
             "message": {
                 "type": "string",
                 "description": "The message text to send. To send an image or file, include MEDIA:<local_path> (e.g. 'MEDIA:/tmp/report.pdf') in the message — the platform will deliver it as a native media attachment."
+            },
+            "topic_name": {
+                "type": "string",
+                "description": "For action='create_topic': the name of the new forum topic to create (max 128 chars). Required when action='create_topic'."
             },
             "emoji": {
                 "type": "string",
@@ -184,7 +188,136 @@ def send_message_tool(args, **kw):
     if action == "unreact":
         return _handle_react(args, remove=True)
 
+    if action == "create_topic":
+        return _handle_create_topic(args)
+
     return _handle_send(args)
+
+
+def _handle_create_topic(args):
+    """Create a new forum topic in a Telegram supergroup or DM chat.
+
+    Requires:
+      - target: the chat_id (e.g. 'telegram:-1001234567890' or just the chat_id
+        part like '-1001234567890')
+      - topic_name: the display name for the new topic (max 128 chars)
+
+    The bot must be an admin in the supergroup with 'Manage Topics' permission,
+    or the DM chat must have Topics enabled by the user.
+    """
+    target = args.get("target", "")
+    topic_name = (args.get("topic_name") or "").strip()
+
+    if not target:
+        return json.dumps(_error("'target' is required when action='create_topic'. Provide the chat_id, e.g. 'telegram:-1001234567890'."))
+    if not topic_name:
+        return json.dumps(_error("'topic_name' is required when action='create_topic'. Provide the display name for the new topic."))
+
+    if len(topic_name) > 128:
+        return json.dumps(_error(f"topic_name must be 128 characters or fewer ({len(topic_name)} chars given)."))
+
+    # Parse target — accept both 'telegram:CHAT_ID' and bare 'CHAT_ID'
+    parts = target.split(":", 1)
+    platform_name = parts[0].strip().lower()
+    if platform_name != "telegram":
+        return json.dumps(_error(f"create_topic only supports Telegram. Got platform: '{platform_name}'"))
+
+    target_ref = parts[1].strip() if len(parts) > 1 else None
+    if not target_ref:
+        return json.dumps(_error("Provide the chat_id as the target, e.g. 'telegram:-1001234567890'."))
+
+    chat_id_str, _, is_explicit = _parse_target_ref(platform_name, target_ref)
+    if not chat_id_str or not is_explicit:
+        return json.dumps(_error(f"Could not parse chat_id from target '{target_ref}'. Use a numeric Telegram chat_id."))
+
+    try:
+        chat_id_int = int(chat_id_str)
+    except (TypeError, ValueError):
+        return json.dumps(_error(f"Invalid chat_id: '{chat_id_str}'. Must be a numeric Telegram chat_id."))
+
+    # Try live adapter first (in-process gateway), then standalone Bot API
+    runner = None
+    try:
+        from gateway.run import _gateway_runner_ref
+        runner = _gateway_runner_ref()
+    except Exception:
+        runner = None
+
+    adapter = None
+    if runner is not None:
+        try:
+            from gateway.config import Platform
+            adapter = runner.adapters.get(Platform.TELEGRAM)
+        except Exception:
+            adapter = None
+
+    if adapter is not None:
+        create_fn = getattr(adapter, "_create_dm_topic", None)
+        if callable(create_fn):
+            try:
+                from model_tools import _run_async
+                thread_id = _run_async(create_fn(chat_id_int, topic_name))
+            except Exception as e:
+                return json.dumps(_error(f"Failed to create topic via adapter: {e}"))
+            if thread_id:
+                return json.dumps({
+                    "success": True,
+                    "platform": "telegram",
+                    "chat_id": chat_id_str,
+                    "topic_name": topic_name,
+                    "thread_id": thread_id,
+                    "note": f"Topic '{topic_name}' created with thread_id {thread_id}. Use 'telegram:{chat_id_str}:{thread_id}' as the target to send messages to this topic."
+                })
+            return json.dumps(_error(
+                f"Topic creation returned no thread_id. The topic may already exist, "
+                f"or the bot may lack 'Manage Topics' permission. "
+                f"Check that the bot is an admin in the supergroup."
+            ))
+
+    # Standalone fallback: call Bot API directly
+    try:
+        from gateway.config import load_gateway_config, Platform
+        config = load_gateway_config()
+        pconfig = config.platforms.get(Platform.TELEGRAM)
+    except Exception as e:
+        return json.dumps(_error(f"Failed to load Telegram config: {e}"))
+
+    if not pconfig or not pconfig.token:
+        return json.dumps(_error("Telegram is not configured. Set up the bot token in ~/.hermes/config.yaml."))
+
+    try:
+        import telegram
+        bot = telegram.Bot(token=pconfig.token)
+        from model_tools import _run_async
+        topic = _run_async(bot.create_forum_topic(chat_id=chat_id_int, name=topic_name))
+        thread_id = topic.message_thread_id
+        return json.dumps({
+            "success": True,
+            "platform": "telegram",
+            "chat_id": chat_id_str,
+            "topic_name": topic_name,
+            "thread_id": thread_id,
+            "note": f"Topic '{topic_name}' created with thread_id {thread_id}. Use 'telegram:{chat_id_str}:{thread_id}' as the target to send messages to this topic."
+        })
+    except Exception as e:
+        error_text = str(e).lower()
+        if "topic_name_duplicate" in error_text or "already" in error_text:
+            return json.dumps(_error(
+                f"A topic named '{topic_name}' already exists in this chat. "
+                f"Use a different name or send a message to the existing topic."
+            ))
+        if "not a forum" in error_text or "forums_disabled" in error_text:
+            return json.dumps(_error(
+                f"Cannot create topic: this chat does not have forum/topics mode enabled. "
+                f"For supergroups: enable 'Topics' in group settings. "
+                f"For DMs: the user must enable Topics in their chat with the bot."
+            ))
+        if "not enough rights" in error_text or "forbidden" in error_text:
+            return json.dumps(_error(
+                f"Bot lacks permission to create topics. "
+                f"Make sure the bot is an admin with 'Manage Topics' permission."
+            ))
+        return json.dumps(_error(f"Failed to create topic: {e}"))
 
 
 def _handle_list():
